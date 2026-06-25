@@ -1,0 +1,391 @@
+"""
+TruthGuard Evaluation Module
+
+Automated evaluation framework for measuring hallucination detection
+performance across different RAG system configurations.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from utils import (
+    SystemResponse,
+    EvaluationMetrics,
+    Claim,
+    VerificationResult,
+    ExperimentResult,
+    logger,
+)
+
+logger = logging.getLogger("truthguard.evaluation")
+
+
+@dataclass
+class QAPair:
+    """A question-answer pair for evaluation."""
+    question: str
+    ground_truth_answer: str
+    ground_truth_claims: List[str] = field(default_factory=list)
+    source_document: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+class EvaluationFramework:
+    """
+    Comprehensive evaluation framework for TruthGuard systems.
+    
+    Computes metrics:
+    - Faithfulness
+    - Citation Accuracy
+    - Context Precision
+    - Context Recall
+    - Answer Correctness
+    - Hallucination Rate
+    - Precision, Recall, F1
+    - Confidence Calibration
+    """
+
+    def compute_metrics(
+        self,
+        response: SystemResponse,
+        ground_truth: Optional[str] = None,
+    ) -> EvaluationMetrics:
+        """
+        Compute all evaluation metrics for a response.
+
+        Args:
+            response: The system response to evaluate.
+            ground_truth: Optional ground truth answer.
+
+        Returns:
+            EvaluationMetrics with all computed scores.
+        """
+        metrics = EvaluationMetrics()
+
+        # Hallucination rate from verification
+        if response.verification_results:
+            total_claims = len(response.verification_results)
+            metrics.num_claims = total_claims
+            metrics.num_supported = sum(
+                1 for v in response.verification_results if v.status == "supported"
+            )
+            metrics.num_contradicted = sum(
+                1 for v in response.verification_results if v.status == "contradicted"
+            )
+            metrics.num_insufficient = sum(
+                1 for v in response.verification_results if v.status == "insufficient_evidence"
+            )
+            metrics.hallucination_rate = (
+                (metrics.num_contradicted + metrics.num_insufficient) / total_claims
+            )
+            metrics.faithfulness = 1.0 - metrics.hallucination_rate
+        else:
+            metrics.num_claims = len(response.claims)
+            metrics.hallucination_rate = 0.0
+            metrics.faithfulness = 0.5  # Unknown
+
+        # Citation accuracy
+        metrics.citation_accuracy = self._compute_citation_accuracy(response)
+
+        # Context precision and recall
+        if ground_truth:
+            metrics.context_precision = self._compute_context_precision(
+                response.retrieved_chunks, response.claims
+            )
+            metrics.context_recall = self._compute_context_recall(
+                response.retrieved_chunks, response.claims
+            )
+        else:
+            metrics.context_precision = 0.5
+            metrics.context_recall = 0.5
+
+        # Answer correctness
+        if ground_truth:
+            metrics.answer_correctness = self._compute_answer_correctness(
+                response.answer, ground_truth
+            )
+        else:
+            metrics.answer_correctness = 0.5
+
+        # Precision, Recall, F1 (at claim level)
+        if response.verification_results:
+            true_positives = sum(
+                1 for v in response.verification_results if v.status == "supported"
+            )
+            false_positives = sum(
+                1 for v in response.verification_results if v.status == "contradicted"
+            )
+            false_negatives = sum(
+                1 for v in response.verification_results if v.status == "insufficient_evidence"
+            )
+
+            precision = true_positives / max(1, true_positives + false_positives)
+            recall = true_positives / max(1, true_positives + false_negatives)
+            metrics.precision = precision
+            metrics.recall = recall
+            metrics.f1_score = (
+                2 * precision * recall / max(0.001, precision + recall)
+            )
+        else:
+            metrics.precision = 0.0
+            metrics.recall = 0.0
+            metrics.f1_score = 0.0
+
+        # Confidence calibration
+        metrics.confidence_calibration = self._compute_confidence_calibration(
+            response.verification_results, response.critic_review
+        )
+
+        # Latency
+        metrics.latency_seconds = response.processing_time
+
+        return metrics
+
+    def _compute_citation_accuracy(self, response: SystemResponse) -> float:
+        """
+        Measure how well citations in the answer map to retrieved evidence.
+        
+        Returns score between 0.0 and 1.0.
+        """
+        if not response.citations:
+            return 0.0
+
+        if not response.retrieved_chunks:
+            return 0.0
+
+        valid_citations = 0
+        cited_chunk_ids = set(r.chunk_id for r in response.retrieved_chunks)
+
+        for citation in response.citations:
+            if citation in cited_chunk_ids:
+                valid_citations += 1
+
+        return valid_citations / len(response.citations)
+
+    def _compute_context_precision(
+        self, chunks: list, claims: list
+    ) -> float:
+        """
+        Measure what fraction of retrieved context is actually useful.
+        
+        Returns score between 0.0 and 1.0.
+        """
+        if not chunks or not claims:
+            return 0.0
+
+        useful_chunks = 0
+        claim_texts = [c.text.lower() if isinstance(c, Claim) else c.get("text", "").lower() for c in claims]
+
+        for chunk in chunks:
+            chunk_text = chunk.text.lower() if hasattr(chunk, 'text') else chunk.get("text", "").lower()
+            chunk_words = set(chunk_text.split())
+            
+            for claim_text in claim_texts:
+                claim_words = set(claim_text.split())
+                if claim_words & chunk_words:
+                    overlap = len(claim_words & chunk_words) / len(claim_words)
+                    if overlap > 0.3:
+                        useful_chunks += 1
+                        break
+
+        return useful_chunks / len(chunks)
+
+    def _compute_context_recall(
+        self, chunks: list, claims: list
+    ) -> float:
+        """
+        Measure how much of the ground truth claims are covered by retrieved context.
+        
+        Returns score between 0.0 and 1.0.
+        """
+        if not chunks or not claims:
+            return 0.0
+
+        covered_claims = 0
+        all_chunk_text = " ".join(
+            chunk.text.lower() if hasattr(chunk, 'text') else chunk.get("text", "").lower()
+            for chunk in chunks
+        )
+
+        for claim in claims:
+            claim_text = claim.text.lower() if isinstance(claim, Claim) else claim.get("text", "").lower()
+            claim_words = set(claim_text.split())
+            chunk_words = set(all_chunk_text.split())
+            
+            overlap = len(claim_words & chunk_words)
+            if overlap > 0 and overlap / len(claim_words) > 0.2:
+                covered_claims += 1
+
+        return covered_claims / len(claims)
+
+    def _compute_answer_correctness(
+        self, predicted: str, ground_truth: str
+    ) -> float:
+        """
+        Compute answer correctness using n-gram overlap.
+        
+        Returns score between 0.0 and 1.0.
+        """
+        pred_words = set(predicted.lower().split())
+        gt_words = set(ground_truth.lower().split())
+
+        if not pred_words or not gt_words:
+            return 0.0
+
+        intersection = pred_words & gt_words
+        union = pred_words | gt_words
+
+        # Jaccard similarity
+        jaccard = len(intersection) / len(union) if union else 0.0
+
+        # Also consider bigram overlap
+        pred_bigrams = self._get_ngrams(predicted.lower(), 2)
+        gt_bigrams = self._get_ngrams(ground_truth.lower(), 2)
+
+        if pred_bigrams and gt_bigrams:
+            bigram_intersection = pred_bigrams & gt_bigrams
+            bigram_overlap = len(bigram_intersection) / max(len(gt_bigrams), 1)
+        else:
+            bigram_overlap = 0.0
+
+        return 0.6 * jaccard + 0.4 * bigram_overlap
+
+    def _get_ngrams(self, text: str, n: int) -> set:
+        """Extract n-grams from text."""
+        words = text.split()
+        return {tuple(words[i:i + n]) for i in range(len(words) - n + 1)}
+
+    def _compute_confidence_calibration(
+        self,
+        verification_results: List[VerificationResult],
+        critic_review: Optional[Any] = None,
+    ) -> float:
+        """
+        Measure how well confidence scores align with actual correctness.
+        
+        Returns calibration score between 0.0 and 1.0.
+        """
+        if not verification_results:
+            return 0.0
+
+        if critic_review:
+            critic_score = getattr(critic_review, 'overall_score', 50) / 100.0
+        else:
+            critic_score = 0.5
+
+        avg_verification_confidence = np.mean(
+            [v.confidence for v in verification_results]
+        )
+
+        # Calibration: how close are confidence scores to actual accuracy
+        accuracy = sum(
+            1 for v in verification_results if v.status == "supported"
+        ) / len(verification_results)
+
+        calibration = 1.0 - abs(avg_verification_confidence - accuracy)
+        return max(0.0, min(1.0, calibration))
+
+
+class EvaluationRunner:
+    """
+    Runs evaluations across multiple system configurations.
+    """
+
+    def __init__(
+        self,
+        evaluation_framework: Optional[EvaluationFramework] = None,
+    ):
+        """
+        Initialize evaluation runner.
+
+        Args:
+            evaluation_framework: The framework to use for metric computation.
+        """
+        self.framework = evaluation_framework or EvaluationFramework()
+        self.results: List[EvaluationMetrics] = []
+
+    def evaluate_single(
+        self,
+        response: SystemResponse,
+        ground_truth: Optional[str] = None,
+    ) -> EvaluationMetrics:
+        """Evaluate a single response."""
+        return self.framework.compute_metrics(response, ground_truth)
+
+    def evaluate_batch(
+        self,
+        responses: List[SystemResponse],
+        ground_truths: Optional[List[str]] = None,
+    ) -> List[EvaluationMetrics]:
+        """
+        Evaluate a batch of responses.
+
+        Args:
+            responses: List of system responses.
+            ground_truths: Optional list of ground truth answers.
+
+        Returns:
+            List of EvaluationMetrics.
+        """
+        metrics_list = []
+        for i, response in enumerate(responses):
+            gt = ground_truths[i] if ground_truths and i < len(ground_truths) else None
+            metrics = self.evaluate_single(response, gt)
+            metrics_list.append(metrics)
+
+        self.results = metrics_list
+        return metrics_list
+
+    def aggregate_results(self) -> Dict[str, float]:
+        """
+        Compute aggregate statistics across all evaluations.
+
+        Returns:
+            Dictionary of mean metric values.
+        """
+        if not self.results:
+            return {}
+
+        metrics_dict = self.results[0].to_dict()
+        aggregated = {}
+
+        for key in metrics_dict.keys():
+            values = [getattr(r, key) for r in self.results if hasattr(r, key)]
+            if values:
+                aggregated[f"mean_{key}"] = float(np.mean(values))
+                aggregated[f"std_{key}"] = float(np.std(values))
+                aggregated[f"min_{key}"] = float(np.min(values))
+                aggregated[f"max_{key}"] = float(np.max(values))
+
+        return aggregated
+
+    def summary_report(self) -> str:
+        """Generate a human-readable summary report."""
+        if not self.results:
+            return "No evaluation results available."
+
+        agg = self.aggregate_results()
+        report_lines = [
+            "=" * 60,
+            "TRUTHGUARD EVALUATION REPORT",
+            "=" * 60,
+            f"Number of evaluations: {len(self.results)}",
+            "-" * 60,
+        ]
+
+        for key, value in sorted(agg.items()):
+            if key.startswith("mean_"):
+                metric_name = key.replace("mean_", "").replace("_", " ").title()
+                report_lines.append(f"  {metric_name}: {value:.4f}")
+
+        report_lines.append("-" * 60)
+        report_lines.append("=" * 60)
+
+        return "\n".join(report_lines)

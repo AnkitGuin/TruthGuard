@@ -1,0 +1,65 @@
+retrieval:
+  embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+  vector_store: "faiss"
+  chunk_size: 512
+  chunk_overlap: 128
+  top_k: 5
+  max_chunk_length: 4096
+
+generation:
+  model: "Qwen/Qwen2.5-3B-Instruct"
+  temperature: 0.3
+  max_new_tokens: 512
+  top_p: 0.95
+  do_sample: true
+  device_map: "auto"
+  load_in_4bit: true
+  torch_dtype: "float16"
+
+verification:
+  min_confidence_threshold: 0.6
+  max_claims_per_answer: 10
+  claim_extraction_temperature: 0.1
+  verification_temperature: 0.0
+
+critic:
+  scoring_range: [0, 100]
+  confidence_threshold: 70.0
+
+revision:
+  max_revision_rounds: 2
+  revision_temperature: 0.2
+
+finetuning:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  learning_rate: 0.0002
+  num_train_epochs: 3
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  warmup_ratio: 0.03
+  weight_decay: 0.01
+  fp16: true
+  bf16: false
+  logging_steps: 10
+  save_steps: 500
+  eval_steps: 500
+  max_seq_length: 2048
+
+experiment:
+  datasets:
+    - "arxiv_sample"
+    - "tech_docs"
+  num_questions: 50
+  systems:
+    - "baseline"
+    - "verification"
+    - "multi_agent"
+  metrics:
+    - "faithfulness"
+    - "citation_accuracy"
+    - "context_precision"
+    - "context_recall"
+    - "answer_correctness"
+    - "hallucination_rate"

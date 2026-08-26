@@ -35,4 +35,6 @@ build/
 
 # Generated results & cache
 results/
-*.index*
+data/evaluation_dataset.json
+*.index*
+

@@ -75,9 +75,8 @@ class EvaluationFramework:
         self,
         claims: List[Claim],
         retrieved_chunks: List[Any],
-        ground_truth: Optional[str] = None,
     ) -> List[VerificationResult]:
-        """Independently verify claims against retrieved chunks and ground truth."""
+        """Independently verify claims strictly against retrieved context chunks."""
         if not claims:
             return []
 
@@ -86,8 +85,6 @@ class EvaluationFramework:
             t = chunk.text if hasattr(chunk, "text") else chunk.get("text", "")
             if t:
                 evidence_parts.append(t)
-        if ground_truth:
-            evidence_parts.append(ground_truth)
 
         all_evidence = " ".join(evidence_parts).lower()
         evidence_words = set(re.findall(r'\b\w+\b', all_evidence))
@@ -162,7 +159,7 @@ class EvaluationFramework:
         else:
             eval_claims = response.claims if response.claims else self._extract_claims_independent(response.answer)
             eval_verification_results = self._verify_claims_independent(
-                eval_claims, response.retrieved_chunks, ground_truth
+                eval_claims, response.retrieved_chunks
             )
 
         total_claims = len(eval_verification_results)

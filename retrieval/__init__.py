@@ -16,8 +16,81 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from tqdm import tqdm
+
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+except ImportError:
+    try:
+        from langchain.text_splitter import RecursiveCharacterTextSplitter
+    except ImportError:
+        class RecursiveCharacterTextSplitter:
+            """Fallback recursive text splitter matching LangChain's interface."""
+            def __init__(
+                self,
+                chunk_size: int = 512,
+                chunk_overlap: int = 128,
+                length_function: Any = len,
+                separators: Optional[List[str]] = None,
+                **kwargs: Any,
+            ):
+                self.chunk_size = chunk_size
+                self.chunk_overlap = chunk_overlap
+                self.length_function = length_function or len
+                self.separators = separators or ["\n\n", "\n", ". ", " ", ""]
+
+            def split_text(self, text: str) -> List[str]:
+                if not text:
+                    return []
+                return self._split(text, self.separators)
+
+            def _split(self, text: str, separators: List[str]) -> List[str]:
+                final_chunks: List[str] = []
+                separator = separators[-1]
+                new_separators = []
+                for i, _s in enumerate(separators):
+                    if _s == "":
+                        separator = _s
+                        break
+                    if _s in text:
+                        separator = _s
+                        new_separators = separators[i + 1:]
+                        break
+
+                splits = text.split(separator) if separator else list(text)
+                good_splits: List[str] = []
+                _sep = separator if separator else ""
+                for s in splits:
+                    if self.length_function(s) < self.chunk_size:
+                        good_splits.append(s)
+                    else:
+                        if good_splits:
+                            final_chunks.extend(self._merge_splits(good_splits, _sep))
+                            good_splits = []
+                        if not new_separators:
+                            final_chunks.append(s)
+                        else:
+                            final_chunks.extend(self._split(s, new_separators))
+                if good_splits:
+                    final_chunks.extend(self._merge_splits(good_splits, _sep))
+                return [c for c in final_chunks if c.strip()]
+
+            def _merge_splits(self, splits: List[str], separator: str) -> List[str]:
+                docs: List[str] = []
+                current_doc: List[str] = []
+                total = 0
+                for s in splits:
+                    _len = self.length_function(s)
+                    if current_doc and total + _len + (self.length_function(separator) if current_doc else 0) > self.chunk_size:
+                        docs.append(separator.join(current_doc))
+                        while current_doc and total > self.chunk_overlap:
+                            popped = current_doc.pop(0)
+                            total -= self.length_function(popped) + (self.length_function(separator) if current_doc else 0)
+                    current_doc.append(s)
+                    total += _len + (self.length_function(separator) if len(current_doc) > 1 else 0)
+                if current_doc:
+                    docs.append(separator.join(current_doc))
+                return docs
 
 from configs.config import RetrievalConfig, SystemConfig
 from utils import RetrievalResult, logger
@@ -83,9 +156,13 @@ class EmbeddingModel:
             Numpy array of embeddings.
         """
         model = self._load_model()
-        if isinstance(texts, str):
+        is_single = isinstance(texts, str)
+        if is_single:
             texts = [texts]
-        return model.encode(texts, show_progress_bar=False, **kwargs)
+        embeddings = model.encode(texts, show_progress_bar=False, **kwargs)
+        if is_single and embeddings.ndim == 2 and embeddings.shape[0] == 1:
+            return embeddings[0]
+        return embeddings
 
     def encode_queries(self, queries: Union[str, List[str]], **kwargs) -> np.ndarray:
         """Encode queries with the query prompt for asymmetric retrieval."""
@@ -142,7 +219,7 @@ class VectorStore(ABC):
 
 
 class FAISSVectorStore(VectorStore):
-    """FAISS-based vector store optimized for CPU usage."""
+    """FAISS-based vector store optimized for CPU usage with automatic NumPy fallback."""
 
     def __init__(self, embedding_model: EmbeddingModel):
         """
@@ -153,20 +230,29 @@ class FAISSVectorStore(VectorStore):
         """
         self.embedding_model = embedding_model
         self._index = None
+        self._numpy_embeddings: Optional[np.ndarray] = None
         self._documents: List[Document] = []
         self._initialized = False
+        self._has_faiss = False
+        try:
+            import faiss
+            self._has_faiss = True
+        except ImportError:
+            self._has_faiss = False
 
     def _ensure_index(self, dimension: int) -> None:
         """Create FAISS index if not already created."""
-        if self._index is None:
+        if self._index is None and self._has_faiss:
             import faiss
             self._index = faiss.IndexFlatIP(dimension)
             self._initialized = True
             logger.info(f"Created FAISS index with dimension {dimension}")
+        elif not self._has_faiss:
+            self._initialized = True
 
     def add_documents(self, documents: List[Document], embeddings: np.ndarray) -> None:
         """
-        Add documents to the FAISS index.
+        Add documents to the index.
         
         Args:
             documents: List of Document objects.
@@ -175,20 +261,32 @@ class FAISSVectorStore(VectorStore):
         if len(documents) == 0:
             return
 
-        dimension = embeddings.shape[1] if embeddings.ndim == 2 else self.embedding_model.dimension
-        self._ensure_index(int(dimension))
-
         if embeddings.ndim == 1:
             embeddings = embeddings.reshape(1, -1)
 
-        faiss.normalize_L2(embeddings)
-        self._index.add(embeddings.astype(np.float32))
+        dimension = embeddings.shape[1]
+        self._ensure_index(int(dimension))
+
+        # Normalize L2
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        normalized_embeddings = (embeddings / norms).astype(np.float32)
+
+        if self._has_faiss:
+            import faiss
+            self._index.add(normalized_embeddings)
+        else:
+            if self._numpy_embeddings is None:
+                self._numpy_embeddings = normalized_embeddings
+            else:
+                self._numpy_embeddings = np.vstack([self._numpy_embeddings, normalized_embeddings])
+
         self._documents.extend(documents)
-        logger.info(f"Added {len(documents)} documents to FAISS index (total: {self.size})")
+        logger.info(f"Added {len(documents)} documents to vector store (total: {self.size})")
 
     def search(self, query_embedding: np.ndarray, top_k: int = 5) -> List[Tuple[Document, float]]:
         """
-        Search for similar documents using FAISS.
+        Search for similar documents.
         
         Args:
             query_embedding: The query embedding vector.
@@ -197,33 +295,50 @@ class FAISSVectorStore(VectorStore):
         Returns:
             List of (Document, score) tuples.
         """
-        if self._index is None or self._index.ntotal == 0:
+        if self.size == 0:
             return []
 
         if query_embedding.ndim == 1:
             query_embedding = query_embedding.reshape(1, -1)
 
-        faiss.normalize_L2(query_embedding)
-        top_k = min(top_k, self._index.ntotal)
-        scores, indices = self._index.search(query_embedding.astype(np.float32), top_k)
+        q_norm = np.linalg.norm(query_embedding, axis=1, keepdims=True)
+        q_norm[q_norm == 0] = 1.0
+        query_norm = (query_embedding / q_norm).astype(np.float32)
+
+        top_k = min(top_k, self.size)
+
+        if self._has_faiss and self._index is not None:
+            scores_raw, indices_raw = self._index.search(query_norm, top_k)
+            scores = scores_raw[0]
+            indices = indices_raw[0]
+        else:
+            sims = np.dot(self._numpy_embeddings, query_norm.T).flatten()
+            indices = np.argsort(-sims)[:top_k]
+            scores = sims[indices]
 
         results = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx < len(self._documents) and idx >= 0:
+        for score, idx in zip(scores, indices):
+            if 0 <= idx < len(self._documents):
                 results.append((self._documents[idx], float(score)))
 
         return results
 
     def save(self, path: str) -> None:
         """
-        Save FAISS index and documents to disk.
+        Save index and documents to disk.
         
         Args:
-            path: Base path (will create .index and .docs files).
+            path: Base path (will create .index/.index.npy and .docs files).
         """
-        import faiss
-        if self._index is not None:
+        if self._has_faiss and self._index is not None:
+            import faiss
             faiss.write_index(self._index, f"{path}.index")
+        else:
+            if self._numpy_embeddings is not None:
+                np.save(f"{path}.index.npy", self._numpy_embeddings)
+            # Create .index file for path compatibility
+            Path(f"{path}.index").touch()
+
         docs_path = f"{path}.docs"
         docs_data = [
             {
@@ -236,18 +351,21 @@ class FAISSVectorStore(VectorStore):
         ]
         with open(docs_path, "w") as f:
             json.dump(docs_data, f)
-        logger.info(f"Saved FAISS store to {path}.index and {path}.docs")
+        logger.info(f"Saved store to {path} and {path}.docs")
 
     def load(self, path: str) -> None:
         """
-        Load FAISS index and documents from disk.
+        Load index and documents from disk.
         
         Args:
-            path: Base path for .index and .docs files.
+            path: Base path for .index/.index.npy and .docs files.
         """
-        import faiss
-        if os.path.exists(f"{path}.index"):
+        if self._has_faiss and os.path.exists(f"{path}.index"):
+            import faiss
             self._index = faiss.read_index(f"{path}.index")
+        elif os.path.exists(f"{path}.index.npy"):
+            self._numpy_embeddings = np.load(f"{path}.index.npy")
+
         if os.path.exists(f"{path}.docs"):
             with open(f"{path}.docs", "r") as f:
                 docs_data = json.load(f)
@@ -260,20 +378,23 @@ class FAISSVectorStore(VectorStore):
                 )
                 for d in docs_data
             ]
-        logger.info(f"Loaded FAISS store from {path}")
+        logger.info(f"Loaded store from {path}")
 
     def clear(self) -> None:
         """Clear all documents and reset the index."""
         self._index = None
+        self._numpy_embeddings = None
         self._documents = []
         self._initialized = False
 
     @property
     def size(self) -> int:
         """Return number of documents in the store."""
-        if self._index is not None:
+        if self._has_faiss and self._index is not None:
             return self._index.ntotal
-        return 0
+        elif self._numpy_embeddings is not None:
+            return len(self._numpy_embeddings)
+        return len(self._documents)
 
 
 class ChromaVectorStore(VectorStore):
@@ -617,7 +738,8 @@ class RetrievalPipeline:
             path: Directory path for saving.
         """
         os.makedirs(path, exist_ok=True)
-        self.vector_store.save(path)
+        store_path = os.path.join(path, "faiss") if self.config.vector_store == "faiss" else os.path.join(path, "chroma")
+        self.vector_store.save(store_path)
 
         config_path = os.path.join(path, "pipeline_config.json")
         config_data = {
@@ -639,7 +761,8 @@ class RetrievalPipeline:
         Args:
             path: Directory path for loading.
         """
-        self.vector_store.load(path)
+        store_path = os.path.join(path, "faiss") if self.config.vector_store == "faiss" else os.path.join(path, "chroma")
+        self.vector_store.load(store_path)
         logger.info(f"Pipeline loaded from {path}")
 
     def clear(self) -> None:

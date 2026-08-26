@@ -118,7 +118,7 @@ We investigate this by comparing three system configurations:
 
 ## Evaluation Framework
 
-TruthGuard implements automated evaluation across **9 metrics**:
+TruthGuard implements automated evaluation across **10 metrics**:
 
 | Metric | Description | Range |
 |--------|-------------|-------|

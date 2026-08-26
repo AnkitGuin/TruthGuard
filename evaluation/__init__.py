@@ -160,11 +160,17 @@ class EvaluationFramework:
         if not response.retrieved_chunks:
             return 0.0
 
+        def _normalize_id(val: str) -> str:
+            return val.strip().strip("[]").strip().lower()
+
         valid_citations = 0
-        cited_chunk_ids = set(r.chunk_id for r in response.retrieved_chunks)
+        cited_chunk_ids = {
+            _normalize_id(r.chunk_id if hasattr(r, "chunk_id") else r.get("chunk_id", ""))
+            for r in response.retrieved_chunks
+        }
 
         for citation in response.citations:
-            if citation in cited_chunk_ids:
+            if _normalize_id(citation) in cited_chunk_ids:
                 valid_citations += 1
 
         return valid_citations / len(response.citations)
@@ -366,6 +372,29 @@ class EvaluationRunner:
 
         return aggregated
 
+    def _average_metrics(self, metrics_list: Optional[List[EvaluationMetrics]] = None) -> EvaluationMetrics:
+        """Compute average metrics across multiple evaluations."""
+        mlist = metrics_list if metrics_list is not None else self.results
+        if not mlist:
+            return EvaluationMetrics()
+
+        avg = EvaluationMetrics()
+        n = len(mlist)
+
+        avg.faithfulness = sum(m.faithfulness for m in mlist) / n
+        avg.citation_accuracy = sum(m.citation_accuracy for m in mlist) / n
+        avg.context_precision = sum(m.context_precision for m in mlist) / n
+        avg.context_recall = sum(m.context_recall for m in mlist) / n
+        avg.answer_correctness = sum(m.answer_correctness for m in mlist) / n
+        avg.hallucination_rate = sum(m.hallucination_rate for m in mlist) / n
+        avg.precision = sum(m.precision for m in mlist) / n
+        avg.recall = sum(m.recall for m in mlist) / n
+        avg.f1_score = sum(m.f1_score for m in mlist) / n
+        avg.confidence_calibration = sum(m.confidence_calibration for m in mlist) / n
+        avg.latency_seconds = sum(m.latency_seconds for m in mlist) / n
+
+        return avg
+
     def summary_report(self) -> str:
         """Generate a human-readable summary report."""
         if not self.results:
@@ -389,3 +418,4 @@ class EvaluationRunner:
         report_lines.append("=" * 60)
 
         return "\n".join(report_lines)
+

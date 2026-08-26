@@ -351,17 +351,18 @@ class ExperimentRunner:
         # Compute aggregate metrics
         avg_metrics = self._average_metrics(metrics_list)
 
-        experiment_id = f"{system_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        sys_str = system_type.value if hasattr(system_type, "value") else str(system_type)
+        experiment_id = f"{sys_str}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         result = ExperimentResult(
             experiment_id=experiment_id,
-            system_type=system_type,
+            system_type=sys_str,
             model_name=self.system_config.generation.model,
             dataset_name=self.config.dataset_name,
             metrics=avg_metrics,
             responses=responses,
         )
 
-        self.results[system_type] = result
+        self.results[sys_str] = result
         return result
 
     def run_all_systems(self) -> Dict[str, ExperimentResult]:
@@ -467,15 +468,18 @@ class ExperimentRunner:
 
         header = f"{'Metric':<25}"
         for sys_type in self.config.systems:
-            header += f" | {sys_type:>15}"
+            s_name = sys_type.value if hasattr(sys_type, "value") else str(sys_type)
+            header += f" | {s_name:>15}"
         report_lines.append(header)
         report_lines.append("-" * len(header))
 
         for name, attr in metrics_names:
             row = f"{name:<25}"
             for sys_type in self.config.systems:
-                if sys_type in self.results:
-                    value = getattr(self.results[sys_type].metrics, attr, 0)
+                s_name = sys_type.value if hasattr(sys_type, "value") else str(sys_type)
+                res = self.results.get(s_name) or self.results.get(sys_type)
+                if res:
+                    value = getattr(res.metrics, attr, 0)
                     row += f" | {value:>15.4f}"
                 else:
                     row += f" | {'N/A':>15}"
@@ -487,21 +491,16 @@ class ExperimentRunner:
         report_lines.append("-" * 70)
         report_lines.append("")
 
-        # Compare hallucination rates
-        baseline_hr = self.results.get(AgentSystem.BASELINE, ExperimentResult(
-            experiment_id="", system_type="", model_name="", dataset_name="",
-            metrics=EvaluationMetrics(hallucination_rate=1.0)
-        )).metrics.hallucination_rate
-        
-        verification_hr = self.results.get(AgentSystem.VERIFICATION, ExperimentResult(
-            experiment_id="", system_type="", model_name="", dataset_name="",
-            metrics=EvaluationMetrics(hallucination_rate=1.0)
-        )).metrics.hallucination_rate
-        
-        multi_agent_hr = self.results.get(AgentSystem.MULTI_AGENT, ExperimentResult(
-            experiment_id="", system_type="", model_name="", dataset_name="",
-            metrics=EvaluationMetrics(hallucination_rate=1.0)
-        )).metrics.hallucination_rate
+        def _get_res(key: Any) -> ExperimentResult:
+            k_str = key.value if hasattr(key, "value") else str(key)
+            return self.results.get(k_str) or self.results.get(key) or ExperimentResult(
+                experiment_id="", system_type="", model_name="", dataset_name="",
+                metrics=EvaluationMetrics()
+            )
+
+        baseline_hr = _get_res(AgentSystem.BASELINE).metrics.hallucination_rate
+        verification_hr = _get_res(AgentSystem.VERIFICATION).metrics.hallucination_rate
+        multi_agent_hr = _get_res(AgentSystem.MULTI_AGENT).metrics.hallucination_rate
 
         report_lines.append(f"  1. Hallucination Rate Reduction:")
         report_lines.append(f"     - Baseline RAG: {baseline_hr:.4f}")
@@ -516,16 +515,8 @@ class ExperimentRunner:
 
         report_lines.append("")
         
-        # Faithfulness comparison
-        baseline_f = self.results.get(AgentSystem.BASELINE, ExperimentResult(
-            experiment_id="", system_type="", model_name="", dataset_name="",
-            metrics=EvaluationMetrics(faithfulness=0.0)
-        )).metrics.faithfulness
-        
-        multi_agent_f = self.results.get(AgentSystem.MULTI_AGENT, ExperimentResult(
-            experiment_id="", system_type="", model_name="", dataset_name="",
-            metrics=EvaluationMetrics(faithfulness=0.0)
-        )).metrics.faithfulness
+        baseline_f = _get_res(AgentSystem.BASELINE).metrics.faithfulness
+        multi_agent_f = _get_res(AgentSystem.MULTI_AGENT).metrics.faithfulness
 
         report_lines.append(f"  2. Faithfulness Improvement:")
         report_lines.append(f"     - Baseline: {baseline_f:.4f}")

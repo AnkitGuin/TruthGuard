@@ -12,12 +12,59 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Literal, Optional
-
-from langgraph.graph import END, StateGraph
-from langgraph.graph.message import add_messages
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from agents.base import AgentState
+
+try:
+    from langgraph.graph import END, StateGraph
+except ImportError:
+    END = "__END__"
+    class StateGraph:
+        """Lightweight fallback for LangGraph StateGraph when langgraph is not installed."""
+        def __init__(self, state_schema: Any):
+            self.state_schema = state_schema
+            self.nodes: Dict[str, Any] = {}
+            self.edges: List[Tuple[str, str]] = []
+            self.conditional_edges: Dict[str, Tuple[Any, Dict[str, str]]] = {}
+
+        def add_node(self, name: str, action: Any) -> None:
+            self.nodes[name] = action
+
+        def add_edge(self, start: str, end: str) -> None:
+            self.edges.append((start, end))
+
+        def add_conditional_edges(self, source: str, condition: Any, mapping: Dict[str, str]) -> None:
+            self.conditional_edges[source] = (condition, mapping)
+
+        def compile(self) -> Any:
+            return CompiledGraph(self.nodes, self.edges, self.conditional_edges)
+
+    class CompiledGraph:
+        def __init__(self, nodes: Dict[str, Any], edges: List[Tuple[str, str]], conditional_edges: Dict[str, Tuple[Any, Dict[str, str]]]):
+            self.nodes = nodes
+            self.edges = edges
+            self.conditional_edges = conditional_edges
+
+        def invoke(self, state: AgentState) -> AgentState:
+            current_node = "retrieve" if "retrieve" in self.nodes else (list(self.nodes.keys())[0] if self.nodes else END)
+            while current_node and current_node != END:
+                if current_node in self.nodes:
+                    node_fn = self.nodes[current_node]
+                    state = node_fn(state)
+
+                if current_node in self.conditional_edges:
+                    cond_fn, branch_map = self.conditional_edges[current_node]
+                    branch_key = cond_fn(state)
+                    next_node = branch_map.get(branch_key, END)
+                else:
+                    next_node = END
+                    for s, e in self.edges:
+                        if s == current_node:
+                            next_node = e
+                            break
+                current_node = next_node
+            return state
 from agents.agents_impl import (
     RetrievalAgent,
     AnswerGenerationAgent,
@@ -252,6 +299,6 @@ class TruthGuardWorkflow:
 
     def get_metrics(self, response: SystemResponse, ground_truth: Optional[str] = None) -> EvaluationMetrics:
         """Compute evaluation metrics for a response."""
-        from evaluation.metrics import EvaluationFramework
+        from evaluation import EvaluationFramework
         evaluator = EvaluationFramework()
         return evaluator.compute_metrics(response, ground_truth)

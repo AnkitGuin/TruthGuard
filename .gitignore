@@ -32,3 +32,9 @@ build/
 *.pt
 *.pth
 *.ckpt
+
+# Generated results & cache
+results/
+data/evaluation_dataset.json
+*.index*
+

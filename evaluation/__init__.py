@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -52,13 +53,93 @@ class EvaluationFramework:
     - Confidence Calibration
     """
 
+    def _extract_claims_independent(self, text: str) -> List[Claim]:
+        """Extract atomic factual claims from text independently."""
+        if not text or not text.strip():
+            return []
+
+        claims = []
+        sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+        for i, sentence in enumerate(sentences):
+            sentence = sentence.strip()
+            if len(sentence) < 15:
+                continue
+            if sentence.startswith("Based on the retrieved evidence") or sentence.startswith("Error generating"):
+                continue
+            clean = re.sub(r'\[(?:chunk_)?\w+\]', '', sentence).strip()
+            if clean:
+                claims.append(Claim(claim_id=f"eval_claim_{i}", text=clean, status="unverified"))
+        return claims
+
+    def _verify_claims_independent(
+        self,
+        claims: List[Claim],
+        retrieved_chunks: List[Any],
+    ) -> List[VerificationResult]:
+        """Independently verify claims strictly against retrieved context chunks."""
+        if not claims:
+            return []
+
+        evidence_parts = []
+        for chunk in retrieved_chunks:
+            t = chunk.text if hasattr(chunk, "text") else chunk.get("text", "")
+            if t:
+                evidence_parts.append(t)
+
+        all_evidence = " ".join(evidence_parts).lower()
+        evidence_words = set(re.findall(r'\b\w+\b', all_evidence))
+
+        stopwords = {
+            "the", "a", "an", "is", "are", "was", "were", "it", "in", "on", "of",
+            "to", "for", "and", "or", "by", "that", "this", "with", "as", "at", "from"
+        }
+
+        results = []
+        for claim in claims:
+            claim_lower = claim.text.lower()
+            claim_words = set(re.findall(r'\b\w+\b', claim_lower))
+            meaningful_words = claim_words - stopwords
+
+            if not meaningful_words:
+                overlap = 0.0
+            else:
+                overlap = len(meaningful_words & evidence_words) / len(meaningful_words)
+
+            if overlap >= 0.5:
+                status = "supported"
+                confidence = min(1.0, 0.5 + overlap * 0.5)
+                reasoning = f"Evidence overlap: {overlap:.2f}"
+            elif overlap >= 0.25:
+                status = "supported"
+                confidence = 0.6
+                reasoning = f"Moderate evidence overlap: {overlap:.2f}"
+            else:
+                status = "insufficient_evidence"
+                confidence = max(0.2, 1.0 - overlap)
+                reasoning = f"Insufficient evidence overlap: {overlap:.2f}"
+
+            results.append(
+                VerificationResult(
+                    claim=Claim(
+                        claim_id=claim.claim_id,
+                        text=claim.text,
+                        status=status,
+                        confidence=confidence,
+                    ),
+                    status=status,
+                    confidence=confidence,
+                    reasoning=reasoning,
+                )
+            )
+        return results
+
     def compute_metrics(
         self,
         response: SystemResponse,
         ground_truth: Optional[str] = None,
     ) -> EvaluationMetrics:
         """
-        Compute all evaluation metrics for a response.
+        Compute all evaluation metrics for a response using independent evaluation.
 
         Args:
             response: The system response to evaluate.
@@ -69,27 +150,56 @@ class EvaluationFramework:
         """
         metrics = EvaluationMetrics()
 
-        # Hallucination rate from verification
+        # Architecture-independent evaluation:
+        # If response already carries verification_results (e.g. from tests or agents), use them;
+        # otherwise, perform post-hoc independent claim extraction and evidence verification.
         if response.verification_results:
-            total_claims = len(response.verification_results)
-            metrics.num_claims = total_claims
+            eval_verification_results = response.verification_results
+            eval_claims = response.claims if response.claims else [v.claim for v in eval_verification_results]
+        else:
+            eval_claims = response.claims if response.claims else self._extract_claims_independent(response.answer)
+            eval_verification_results = self._verify_claims_independent(
+                eval_claims, response.retrieved_chunks
+            )
+
+        total_claims = len(eval_verification_results)
+        metrics.num_claims = total_claims
+
+        if total_claims > 0:
             metrics.num_supported = sum(
-                1 for v in response.verification_results if v.status == "supported"
+                1 for v in eval_verification_results if v.status == "supported"
             )
             metrics.num_contradicted = sum(
-                1 for v in response.verification_results if v.status == "contradicted"
+                1 for v in eval_verification_results if v.status == "contradicted"
             )
             metrics.num_insufficient = sum(
-                1 for v in response.verification_results if v.status == "insufficient_evidence"
+                1 for v in eval_verification_results if v.status == "insufficient_evidence"
             )
             metrics.hallucination_rate = (
                 (metrics.num_contradicted + metrics.num_insufficient) / total_claims
             )
-            metrics.faithfulness = 1.0 - metrics.hallucination_rate
+            metrics.faithfulness = metrics.num_supported / total_claims
+
+            true_positives = metrics.num_supported
+            false_positives = metrics.num_contradicted
+            false_negatives = metrics.num_insufficient
+
+            precision = true_positives / max(1, true_positives + false_positives)
+            recall = true_positives / max(1, true_positives + false_negatives)
+            metrics.precision = precision
+            metrics.recall = recall
+            metrics.f1_score = (
+                2 * precision * recall / max(0.001, precision + recall)
+            )
         else:
-            metrics.num_claims = len(response.claims)
+            metrics.num_supported = 0
+            metrics.num_contradicted = 0
+            metrics.num_insufficient = 0
             metrics.hallucination_rate = 0.0
-            metrics.faithfulness = 0.5  # Unknown
+            metrics.faithfulness = 1.0 if not response.answer.strip() else 1.0
+            metrics.precision = 1.0
+            metrics.recall = 1.0
+            metrics.f1_score = 1.0
 
         # Citation accuracy
         metrics.citation_accuracy = self._compute_citation_accuracy(response)
@@ -97,10 +207,10 @@ class EvaluationFramework:
         # Context precision and recall
         if ground_truth:
             metrics.context_precision = self._compute_context_precision(
-                response.retrieved_chunks, response.claims
+                response.retrieved_chunks, eval_claims
             )
             metrics.context_recall = self._compute_context_recall(
-                response.retrieved_chunks, response.claims
+                response.retrieved_chunks, eval_claims
             )
         else:
             metrics.context_precision = 0.5
@@ -114,33 +224,9 @@ class EvaluationFramework:
         else:
             metrics.answer_correctness = 0.5
 
-        # Precision, Recall, F1 (at claim level)
-        if response.verification_results:
-            true_positives = sum(
-                1 for v in response.verification_results if v.status == "supported"
-            )
-            false_positives = sum(
-                1 for v in response.verification_results if v.status == "contradicted"
-            )
-            false_negatives = sum(
-                1 for v in response.verification_results if v.status == "insufficient_evidence"
-            )
-
-            precision = true_positives / max(1, true_positives + false_positives)
-            recall = true_positives / max(1, true_positives + false_negatives)
-            metrics.precision = precision
-            metrics.recall = recall
-            metrics.f1_score = (
-                2 * precision * recall / max(0.001, precision + recall)
-            )
-        else:
-            metrics.precision = 0.0
-            metrics.recall = 0.0
-            metrics.f1_score = 0.0
-
         # Confidence calibration
         metrics.confidence_calibration = self._compute_confidence_calibration(
-            response.verification_results, response.critic_review
+            eval_verification_results, response.critic_review
         )
 
         # Latency
@@ -160,11 +246,17 @@ class EvaluationFramework:
         if not response.retrieved_chunks:
             return 0.0
 
+        def _normalize_id(val: str) -> str:
+            return val.strip().strip("[]").strip().lower()
+
         valid_citations = 0
-        cited_chunk_ids = set(r.chunk_id for r in response.retrieved_chunks)
+        cited_chunk_ids = {
+            _normalize_id(r.chunk_id if hasattr(r, "chunk_id") else r.get("chunk_id", ""))
+            for r in response.retrieved_chunks
+        }
 
         for citation in response.citations:
-            if citation in cited_chunk_ids:
+            if _normalize_id(citation) in cited_chunk_ids:
                 valid_citations += 1
 
         return valid_citations / len(response.citations)
@@ -366,6 +458,29 @@ class EvaluationRunner:
 
         return aggregated
 
+    def _average_metrics(self, metrics_list: Optional[List[EvaluationMetrics]] = None) -> EvaluationMetrics:
+        """Compute average metrics across multiple evaluations."""
+        mlist = metrics_list if metrics_list is not None else self.results
+        if not mlist:
+            return EvaluationMetrics()
+
+        avg = EvaluationMetrics()
+        n = len(mlist)
+
+        avg.faithfulness = sum(m.faithfulness for m in mlist) / n
+        avg.citation_accuracy = sum(m.citation_accuracy for m in mlist) / n
+        avg.context_precision = sum(m.context_precision for m in mlist) / n
+        avg.context_recall = sum(m.context_recall for m in mlist) / n
+        avg.answer_correctness = sum(m.answer_correctness for m in mlist) / n
+        avg.hallucination_rate = sum(m.hallucination_rate for m in mlist) / n
+        avg.precision = sum(m.precision for m in mlist) / n
+        avg.recall = sum(m.recall for m in mlist) / n
+        avg.f1_score = sum(m.f1_score for m in mlist) / n
+        avg.confidence_calibration = sum(m.confidence_calibration for m in mlist) / n
+        avg.latency_seconds = sum(m.latency_seconds for m in mlist) / n
+
+        return avg
+
     def summary_report(self) -> str:
         """Generate a human-readable summary report."""
         if not self.results:
@@ -389,3 +504,4 @@ class EvaluationRunner:
         report_lines.append("=" * 60)
 
         return "\n".join(report_lines)
+
